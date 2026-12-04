@@ -1,0 +1,567 @@
+
+/************************************************************
+ ALLO INNOWARE - RECURRING TASK & ESCALATION SYSTEM
+ Google Sheets + Apps Script
+************************************************************/
+
+const SHEETS = {
+  tasks: "TASK_MASTER",
+  workbench: "EMPLOYEE_WORKBENCH",
+  cycles: "CYCLE_REGISTER",
+  log: "COMPLETION_LOG",
+  dashboard: "MANAGER_DASHBOARD",
+  escalation: "ESCALATION_TRACKER",
+  settings: "SETTINGS_SLA"
+};
+
+const HEADERS = {
+  TASK_MASTER: [
+    "Task_ID", "Task_Name", "Owner_Name", "Owner_Email",
+    "Frequency", "Interval_Days", "Due_Time",
+    "Proof_Requirement", "Working_Days_Only", "Active"
+  ],
+  EMPLOYEE_WORKBENCH: [
+    "Cycle_ID", "Task_ID", "Task_Name", "Owner_Name",
+    "Due_Date", "Due_Time", "Status", "Ticket_ID",
+    "Proof_Link", "Mark_Complete"
+  ],
+  CYCLE_REGISTER: [
+    "Cycle_ID", "Task_ID", "Task_Name", "Owner_Name",
+    "Owner_Email", "Cycle_Start", "Due_Date", "Due_Time",
+    "Status", "Ticket_ID", "Proof_Link", "Completed_At",
+    "Completed_By", "Manager_Alert_Sent_At",
+    "Manager_Acknowledged", "Manager_Acknowledged_At",
+    "Leadership_Escalated_At", "Next_Cycle_Created"
+  ],
+  COMPLETION_LOG: [
+    "Completion_ID", "Cycle_ID", "Task_ID", "Task_Name",
+    "Owner_Name", "Completed_By", "Completed_At",
+    "Ticket_ID", "Proof_Link"
+  ],
+  MANAGER_DASHBOARD: [
+    "Cycle_ID", "Task_ID", "Task_Name", "Owner_Name",
+    "Owner_Email", "Due_Date", "Due_Time", "Status",
+    "Ticket_ID", "Proof_Link", "Manager_Acknowledge"
+  ],
+  ESCALATION_TRACKER: [
+    "Event_ID", "Cycle_ID", "Task_ID", "Owner_Name",
+    "Event_Type", "Event_Time", "Recipient", "Details"
+  ]
+};
+
+/* RUN THIS FIRST */
+function setupSystem() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  Object.keys(HEADERS).forEach(name => {
+    let sh = ss.getSheetByName(name);
+    if (!sh) sh = ss.insertSheet(name);
+
+    const headers = HEADERS[name];
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]);
+    sh.getRange(1, 1, 1, headers.length)
+      .setFontWeight("bold")
+      .setBackground("#d9eaf7")
+      .setWrap(true);
+    sh.setFrozenRows(1);
+  });
+
+  const settings = ss.getSheetByName(SHEETS.settings);
+  settings.getRange("A1:B10").setValues([
+    ["Setting", "Value"],
+    ["Timezone", "Asia/Kolkata"],
+    ["Manager_Email", ""],
+    ["Leadership_Email", ""],
+    ["Manager_Alert_Delay_Minutes", 30],
+    ["Manager_Acknowledgement_SLA_Hours", 2],
+    ["Leadership_Escalation_Hours", 4],
+    ["Daily_Task_Due_Time", "17:00"],
+    ["Working_Days", "Monday-Friday"],
+    ["Test_Mode", true]
+  ]);
+
+  createInitialCycles();
+  refreshViews();
+
+  // Remove duplicate automation triggers before installing one.
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === "runAutomation") {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+
+  ScriptApp.newTrigger("runAutomation")
+    .timeBased()
+    .everyMinutes(15)
+    .create();
+
+  SpreadsheetApp.getActive().toast(
+    "Setup complete. Initial task cycles created.",
+    "Allo Innoware", 6
+  );
+}
+
+/* INITIAL CYCLE CREATION */
+function createInitialCycles() {
+  const ss = SpreadsheetApp.getActive();
+  const tasks = ss.getSheetByName(SHEETS.tasks);
+  const cycles = ss.getSheetByName(SHEETS.cycles);
+
+  if (tasks.getLastRow() < 2) return;
+
+  const taskRows = tasks.getRange(
+    2, 1, tasks.getLastRow() - 1, 10
+  ).getValues();
+
+  const existing = cycles.getLastRow() > 1
+    ? cycles.getRange(2, 2, cycles.getLastRow() - 1, 1)
+        .getValues().flat()
+    : [];
+
+  const known = new Set(existing);
+  const now = new Date();
+  const newRows = [];
+
+  taskRows.forEach(t => {
+    const [id, name, owner, email, frequency, interval,
+      dueTime, proof, workingDays, active] = t;
+
+    if (!id || active !== true || known.has(id)) return;
+
+    newRows.push([
+      makeId(), id, name, owner, email,
+      now, dateOnly(now), dueTime || "17:00",
+      "PENDING", "", "", "", "", "",
+      false, "", "", false
+    ]);
+  });
+
+  if (newRows.length) {
+    cycles.getRange(
+      cycles.getLastRow() + 1, 1, newRows.length, 18
+    ).setValues(newRows);
+  }
+}
+
+/* MAIN AUTOMATION - RUNS EVERY 15 MINUTES */
+function runAutomation() {
+  createInitialCycles();
+  updateOverdueStatuses();
+  processAlertsAndEscalations();
+  refreshViews();
+}
+
+/* MARK TASKS OVERDUE WHEN DEADLINE HAS PASSED */
+function updateOverdueStatuses() {
+  const sh = SpreadsheetApp.getActive().getSheetByName(SHEETS.cycles);
+  if (sh.getLastRow() < 2) return;
+
+  const rows = sh.getRange(2, 1, sh.getLastRow() - 1, 18).getValues();
+  const now = new Date();
+
+  rows.forEach((r, i) => {
+    if (r[8] === "COMPLETED") return;
+
+    const due = combineDateTime(r[6], r[7]);
+    if (due && now > due && r[8] !== "OVERDUE") {
+      sh.getRange(i + 2, 9).setValue("OVERDUE");
+    }
+  });
+}
+
+/* EMAIL ALERTS AND LEADERSHIP ESCALATION */
+function processAlertsAndEscalations() {
+  const ss = SpreadsheetApp.getActive();
+  const cycles = ss.getSheetByName(SHEETS.cycles);
+  const settings = readSettings();
+  if (cycles.getLastRow() < 2) return;
+
+  const rows = cycles.getRange(
+    2, 1, cycles.getLastRow() - 1, 18
+  ).getValues();
+
+  const now = new Date();
+  const testMode = String(settings.Test_Mode).toUpperCase() === "TRUE";
+
+  rows.forEach((r, i) => {
+    const rowNumber = i + 2;
+    const status = r[8];
+    if (status === "COMPLETED") return;
+
+    const due = combineDateTime(r[6], r[7]);
+    if (!due || now <= due) return;
+
+    const minutesLate = (now - due) / 60000;
+    const alertDelay = Number(settings.Manager_Alert_Delay_Minutes || 30);
+    const escalationHours = Number(settings.Leadership_Escalation_Hours || 4);
+
+    // Manager alert - only once per cycle.
+    if (!r[13] && minutesLate >= alertDelay) {
+      const manager = settings.Manager_Email;
+
+      if (manager && !testMode) {
+        MailApp.sendEmail(
+          manager,
+          "Overdue Task Alert: " + r[2],
+          "Task: " + r[2] +
+          "\nEmployee: " + r[3] +
+          "\nDue: " + formatDateTime(due) +
+          "\nCycle ID: " + r[0] +
+          "\n\nPlease review the manager dashboard and acknowledge this alert."
+        );
+
+        cycles.getRange(rowNumber, 14).setValue(now);
+        logEvent(r, "MANAGER_ALERT_SENT", manager,
+          "Manager notified of overdue task.");
+     } else if (testMode) {
+  cycles.getRange(rowNumber, 14).setValue(now);
+
+  logEvent(r, "TEST_MODE_MANAGER_ALERT",
+    manager || "Manager email not configured",
+    "Simulated alert. No email sent.");
+}
+    }
+
+    // Leadership escalation - only once per cycle.
+    if (!r[16] && minutesLate >= escalationHours * 60) {
+      const leadership = settings.Leadership_Email;
+
+      if (leadership && !testMode) {
+        MailApp.sendEmail(
+          leadership,
+          "Leadership Escalation: " + r[2],
+          "Unresolved overdue task.\nTask: " + r[2] +
+          "\nEmployee: " + r[3] +
+          "\nCycle ID: " + r[0] +
+          "\nManager acknowledged: " + (r[14] === true) +
+          "\nDue: " + formatDateTime(due)
+        );
+
+        cycles.getRange(rowNumber, 17).setValue(now);
+        logEvent(r, "LEADERSHIP_ESCALATION_SENT", leadership,
+          "Task remained unresolved beyond escalation SLA.");
+      } else if (testMode) {
+  cycles.getRange(rowNumber, 17).setValue(now);
+
+  logEvent(r, "TEST_MODE_LEADERSHIP_ESCALATION",
+    leadership || "Leadership email not configured",
+    "Simulated escalation. No email sent.");
+}
+    }
+  });
+}
+
+/* EMPLOYEE AND MANAGER EDIT ACTIONS */
+
+function handleEdit(e) {
+  if (!e || !e.range) return;
+
+  const sh = e.range.getSheet();
+  const row = e.range.getRow();
+  const col = e.range.getColumn();
+
+  if (row < 2) return;
+
+  if (
+    sh.getName() === SHEETS.workbench &&
+    col === 10 &&
+    e.value === "TRUE"
+  ) {
+    completeTask(row);
+  }
+
+  if (
+    sh.getName() === SHEETS.dashboard &&
+    col === 11 &&
+    e.value === "TRUE"
+  ) {
+    acknowledgeTask(row);
+  }
+}
+
+
+/* EMPLOYEE COMPLETION */
+function completeTask(workbenchRow) {
+  const ss = SpreadsheetApp.getActive();
+  const wb = ss.getSheetByName(SHEETS.workbench);
+  const cycles = ss.getSheetByName(SHEETS.cycles);
+  const log = ss.getSheetByName(SHEETS.log);
+
+  const values = wb.getRange(workbenchRow, 1, 1, 10).getValues()[0];
+  const [cycleId, taskId, taskName, owner, dueDate, dueTime,
+    status, ticket, proof] = values;
+
+  const cycleData = cycles.getLastRow() > 1
+    ? cycles.getRange(2, 1, cycles.getLastRow() - 1, 18).getValues()
+    : [];
+
+  const index = cycleData.findIndex(r => r[0] === cycleId);
+
+  if (index < 0 || cycleData[index][8] === "COMPLETED") {
+    wb.getRange(workbenchRow, 10).setValue(false);
+    return;
+  }
+
+  const cycle = cycleData[index];
+  const requirement = getTaskProofRequirement(taskId);
+
+  if (requirement.toLowerCase().includes("ticket") && !ticket) {
+    wb.getRange(workbenchRow, 10).setValue(false);
+    SpreadsheetApp.getActive().toast(
+      "Enter the Portal Ticket ID before completing.",
+      "Proof required", 5
+    );
+    return;
+  }
+
+  if (!requirement.toLowerCase().includes("ticket") && !proof) {
+    wb.getRange(workbenchRow, 10).setValue(false);
+    SpreadsheetApp.getActive().toast(
+      "Enter the evidence link before completing.",
+      "Proof required", 5
+    );
+    return;
+  }
+
+  const now = new Date();
+  const completedBy = Session.getActiveUser().getEmail() ||
+    cycle[4] || owner || "Employee";
+
+  const cycleSheetRow = index + 2;
+  cycles.getRange(cycleSheetRow, 9).setValue("COMPLETED");
+  cycles.getRange(cycleSheetRow, 10, 1, 4).setValues([[
+    ticket || "", proof || "", now, completedBy
+  ]]);
+
+  // Unique completion ID prevents duplicate log entries.
+  const completionId = "COMP-" + cycleId;
+  const existingIds = log.getLastRow() > 1
+    ? log.getRange(2, 1, log.getLastRow() - 1, 1).getValues().flat()
+    : [];
+
+  if (!existingIds.includes(completionId)) {
+    log.appendRow([
+      completionId, cycleId, taskId, taskName, owner,
+      completedBy, now, ticket || "", proof || ""
+    ]);
+  }
+
+  logEvent(cycle, "TASK_COMPLETED", completedBy,
+    "Employee submitted completion and proof.");
+
+  createNextCycle(cycle, now);
+  refreshViews();
+
+  SpreadsheetApp.getActive().toast(
+    "Task completed and next cycle scheduled.",
+    "Success", 5
+  );
+}
+
+/* CREATE NEXT CYCLE AFTER COMPLETION */
+function createNextCycle(cycle, completedAt) {
+  const ss = SpreadsheetApp.getActive();
+  const cycles = ss.getSheetByName(SHEETS.cycles);
+  const tasks = ss.getSheetByName(SHEETS.tasks);
+
+  const taskRows = tasks.getRange(
+    2, 1, Math.max(tasks.getLastRow() - 1, 1), 10
+  ).getValues();
+
+  const task = taskRows.find(t => t[0] === cycle[1]);
+  if (!task || task[9] !== true) return;
+
+  const frequency = String(task[4]).toUpperCase();
+  const interval = Number(task[5] || 1);
+  let nextDue = new Date(completedAt);
+
+  if (frequency === "DAILY") {
+    nextDue.setDate(nextDue.getDate() + 1);
+    while (nextDue.getDay() === 0 || nextDue.getDay() === 6) {
+      nextDue.setDate(nextDue.getDate() + 1);
+    }
+  } else {
+    nextDue.setDate(nextDue.getDate() + interval);
+  }
+
+  const newCycleId = makeId();
+  cycles.appendRow([
+    newCycleId, task[0], task[1], task[2], task[3],
+    completedAt, dateOnly(nextDue), task[6] || "17:00",
+    "PENDING", "", "", "", "", "", false, "", "", false
+  ]);
+
+  // Mark old cycle as having its next cycle created.
+  const oldRows = cycles.getRange(
+    2, 1, cycles.getLastRow() - 1, 18
+  ).getValues();
+  const oldIndex = oldRows.findIndex(r => r[0] === cycle[0]);
+  if (oldIndex >= 0) {
+    cycles.getRange(oldIndex + 2, 18).setValue(true);
+  }
+}
+
+/* MANAGER ACKNOWLEDGEMENT */
+function acknowledgeTask(dashboardRow) {
+  const ss = SpreadsheetApp.getActive();
+  const dashboard = ss.getSheetByName(SHEETS.dashboard);
+  const cycles = ss.getSheetByName(SHEETS.cycles);
+  const cycleId = dashboard.getRange(dashboardRow, 1).getValue();
+
+  if (!cycleId) return;
+
+  const rows = cycles.getRange(
+    2, 1, Math.max(cycles.getLastRow() - 1, 1), 18
+  ).getValues();
+
+  const index = rows.findIndex(r => r[0] === cycleId);
+  if (index < 0) return;
+
+  const now = new Date();
+  cycles.getRange(index + 2, 15).setValue(true);
+  cycles.getRange(index + 2, 16).setValue(now);
+
+  logEvent(rows[index], "MANAGER_ACKNOWLEDGED",
+    Session.getActiveUser().getEmail() || "Manager",
+    "Manager acknowledged the overdue task.");
+
+  refreshViews();
+}
+
+/* REFRESH EMPLOYEE AND MANAGER SCREENS */
+function refreshViews() {
+  const ss = SpreadsheetApp.getActive();
+  const cycles = ss.getSheetByName(SHEETS.cycles);
+  const wb = ss.getSheetByName(SHEETS.workbench);
+  const dash = ss.getSheetByName(SHEETS.dashboard);
+
+  // Preserve employee-entered proof/ticket values.
+  const entered = {};
+  if (wb.getLastRow() > 1) {
+    wb.getRange(2, 1, wb.getLastRow() - 1, 10).getValues()
+      .forEach(r => { if (r[0]) entered[r[0]] = [r[7], r[8]]; });
+  }
+
+  if (wb.getLastRow() > 1) {
+    wb.getRange(2, 1, wb.getLastRow() - 1, 10).clearContent();
+  }
+  if (dash.getLastRow() > 1) {
+    dash.getRange(2, 1, dash.getLastRow() - 1, 11).clearContent();
+  }
+
+  if (cycles.getLastRow() < 2) return;
+
+  const rows = cycles.getRange(
+    2, 1, cycles.getLastRow() - 1, 18
+  ).getValues();
+
+  const workRows = [];
+  const dashboardRows = [];
+
+  rows.forEach(r => {
+    if (r[8] === "COMPLETED") return;
+
+    const saved = entered[r[0]] || ["", ""];
+    workRows.push([
+      r[0], r[1], r[2], r[3], r[6], r[7],
+      r[8], r[9] || saved[0], r[10] || saved[1], false
+    ]);
+
+    dashboardRows.push([
+      r[0], r[1], r[2], r[3], r[4], r[6],
+      r[7], r[8], r[9], r[10], r[14] === true
+    ]);
+  });
+
+  if (workRows.length) {
+    wb.getRange(2, 1, workRows.length, 10).setValues(workRows);
+    wb.getRange(2, 10, workRows.length, 1).insertCheckboxes();
+  }
+
+  if (dashboardRows.length) {
+    dash.getRange(2, 1, dashboardRows.length, 11)
+      .setValues(dashboardRows);
+    dash.getRange(2, 11, dashboardRows.length, 1)
+      .insertCheckboxes();
+  }
+}
+
+/* EVENT AUDIT TRAIL */
+function logEvent(cycle, type, recipient, details) {
+  const sh = SpreadsheetApp.getActive().getSheetByName(SHEETS.escalation);
+  const eventId = cycle[0] + "-" + type;
+
+  const existing = sh.getLastRow() > 1
+    ? sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues().flat()
+    : [];
+
+  if (existing.includes(eventId)) return;
+
+  sh.appendRow([
+    eventId, cycle[0], cycle[1], cycle[3],
+    type, new Date(), recipient, details
+  ]);
+}
+
+/* UTILITIES */
+function readSettings() {
+  const sh = SpreadsheetApp.getActive().getSheetByName(SHEETS.settings);
+  const values = sh.getRange(1, 1, sh.getLastRow(), 2).getValues();
+  const result = {};
+  values.slice(1).forEach(r => result[r[0]] = r[1]);
+  return result;
+}
+
+function getTaskProofRequirement(taskId) {
+  const sh = SpreadsheetApp.getActive().getSheetByName(SHEETS.tasks);
+  if (sh.getLastRow() < 2) return "";
+  const rows = sh.getRange(2, 1, sh.getLastRow() - 1, 10).getValues();
+  const task = rows.find(r => r[0] === taskId);
+  return task ? String(task[7] || "") : "";
+}
+
+function makeId() {
+  return "CYC-" + Utilities.getUuid().substring(0, 8).toUpperCase();
+}
+
+function dateOnly(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+function combineDateTime(date, time) {
+  if (!(date instanceof Date)) return null;
+
+  const result = new Date(date);
+
+  if (time instanceof Date) {
+    result.setHours(time.getHours(), time.getMinutes(), 0, 0);
+  } else if (typeof time === "number") {
+    const totalMinutes = Math.round(time * 24 * 60);
+    result.setHours(
+      Math.floor(totalMinutes / 60),
+      totalMinutes % 60,
+      0,
+      0
+    );
+  } else {
+    const parts = String(time || "17:00").split(":");
+    result.setHours(
+      Number(parts[0]) || 17,
+      Number(parts[1]) || 0,
+      0,
+      0
+    );
+  }
+
+  return result;
+}
+function formatDateTime(d) {
+  return Utilities.formatDate(
+    d, "Asia/Kolkata", "dd-MMM-yyyy HH:mm"
+  );
+}
+
+function testCompletePortalTaskA() {
+  completeTask(3);
+}
+
